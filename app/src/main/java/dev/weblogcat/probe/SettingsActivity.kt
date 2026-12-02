@@ -13,6 +13,7 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.asImageBitmap
@@ -21,6 +22,7 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.CancellationException
@@ -74,6 +76,7 @@ class SettingsActivity : ComponentActivity() {
                     FilledTonalButton(onClick = { if (!LogService.hasReadLogs(this@SettingsActivity)) Toast.makeText(this@SettingsActivity, "请先授予 READ_LOGS 权限", Toast.LENGTH_LONG).show() else { startForegroundService(Intent(this@SettingsActivity, LogService::class.java).setAction("restart").putExtra("port", LogService.configuredPort(this@SettingsActivity))); Toast.makeText(this@SettingsActivity, "正在请求日志访问", Toast.LENGTH_SHORT).show() } }, modifier = Modifier.fillMaxWidth()) { Text("重新请求日志访问") }
                     androidx.compose.foundation.text.selection.SelectionContainer { Text("电脑授权命令\nadb shell pm grant $packageName android.permission.READ_LOGS", fontSize = 12.sp) }
                 }
+                if (Build.VERSION.SDK_INT >= 30) LogTagDebugSettings()
                 PageCard {
                     Text("关于", fontSize = 18.sp, fontWeight = FontWeight.SemiBold)
                     Text("当前版本  $version", fontSize = 14.sp)
@@ -121,5 +124,108 @@ class SettingsActivity : ComponentActivity() {
             },
             confirmButton = { TextButton(onClick = { shareOpen = false }) { Text("关闭") } }
         )
+    }
+
+    @Composable
+    private fun LogTagDebugSettings() {
+        val scope = rememberCoroutineScope()
+        var tag by rememberSaveable { mutableStateOf("") }
+        var connectPort by rememberSaveable { mutableStateOf("") }
+        var connectedPort by remember { mutableStateOf<Int?>(null) }
+        var working by remember { mutableStateOf(false) }
+        var result by remember { mutableStateOf("") }
+
+        LaunchedEffect(working) {
+            while (!working) {
+                val port = withContext(Dispatchers.IO) { LocalAdb.connectedLogTagPort() }
+                connectedPort = port
+                if (port != null) connectPort = port.toString()
+                delay(1000)
+            }
+        }
+
+        fun runAdb(progress: String, failure: String, action: (LocalAdb) -> String) {
+            working = true
+            result = progress
+            scope.launch {
+                try {
+                    result = withContext(Dispatchers.IO) { action(LocalAdb.get(this@SettingsActivity)) }
+                } catch (cancel: CancellationException) {
+                    throw cancel
+                } catch (_: Exception) {
+                    result = failure
+                } catch (_: LinkageError) {
+                    result = "当前设备无法使用本机 ADB。"
+                } finally {
+                    working = false
+                }
+            }
+        }
+
+        PageCard {
+            Text("无线 ADB 与日志 Tag", fontSize = 18.sp, fontWeight = FontWeight.SemiBold)
+            Text("完成无线调试配对后，保持无线调试开启，填写无线调试主页的连接端口。", fontSize = 13.sp)
+            OutlinedTextField(
+                value = connectPort,
+                onValueChange = { connectPort = it; result = "" },
+                label = { Text("无线调试连接端口") },
+                singleLine = true,
+                enabled = !working && connectedPort == null,
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                modifier = Modifier.fillMaxWidth()
+            )
+            Text(if (connectedPort == null) "ADB 未连接" else "ADB 已连接", fontSize = 13.sp)
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                FilledTonalButton(
+                    enabled = !working && connectedPort == null,
+                    modifier = Modifier.weight(1f),
+                    onClick = {
+                        val port = connectPort.trim().toIntOrNull()
+                        if (port == null || port !in 1..65535) {
+                            result = "请输入 1–65535 的无线调试连接端口。"
+                        } else {
+                            runAdb("正在连接 ADB…", "连接失败，请检查无线调试、配对状态和连接端口。") { adb ->
+                                adb.connectLogTagAdb(this@SettingsActivity, port)
+                                ""
+                            }
+                        }
+                    }
+                ) { Text("连接 ADB") }
+                FilledTonalButton(
+                    enabled = !working && connectedPort != null,
+                    modifier = Modifier.weight(1f),
+                    onClick = {
+                        runAdb("正在断开 ADB…", "断开失败，请重试。") { adb ->
+                            adb.disconnectLogTagAdb()
+                            ""
+                        }
+                    }
+                ) { Text("断开 ADB") }
+            }
+            OutlinedTextField(
+                value = tag,
+                onValueChange = { tag = it; result = "" },
+                label = { Text("日志 Tag") },
+                singleLine = true,
+                enabled = !working,
+                modifier = Modifier.fillMaxWidth()
+            )
+            FilledTonalButton(
+                enabled = !working && connectedPort != null,
+                modifier = Modifier.fillMaxWidth(),
+                onClick = {
+                    val logTag = tag.trim()
+                    if (!LocalAdb.isValidLogTag(logTag)) {
+                        result = "请输入日志 Tag，仅支持字母、数字、下划线、连字符和分隔用的点。"
+                    } else {
+                        runAdb("正在设置日志 Tag…", "设置失败，请检查无线 ADB 连接后重试。") { adb ->
+                            if (adb.setLogTagDebug(logTag)) "$logTag 已设为 DEBUG。"
+                            else "未能确认设置，请检查设备是否允许修改此日志属性。"
+                        }
+                    }
+                }
+            ) { Text("设为 DEBUG") }
+            if (result.isNotEmpty()) Text(result, fontSize = 13.sp)
+        }
     }
 }

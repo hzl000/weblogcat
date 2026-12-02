@@ -31,10 +31,11 @@ import org.bouncycastle.cert.jcajce.JcaX509CertificateConverter
 import org.bouncycastle.cert.jcajce.JcaX509v3CertificateBuilder
 import org.bouncycastle.operator.jcajce.JcaContentSignerBuilder
 
-/** 本机 ADB 客户端只连接本机 Wi-Fi 地址，只执行固定的权限授权命令。 */
+/** 本机 ADB 客户端只连接本机 Wi-Fi 地址，执行日志授权和日志级别设置。 */
 class LocalAdb private constructor(context: Context) : AbsAdbConnectionManager() {
     private val adbPrivateKey: PrivateKey
     private val adbCertificate: Certificate
+    private var logTagPort: Int? = null
     init {
         setApi(Build.VERSION.SDK_INT); setTimeout(8, TimeUnit.SECONDS); setThrowOnUnauthorised(true)
         val store = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
@@ -71,7 +72,7 @@ class LocalAdb private constructor(context: Context) : AbsAdbConnectionManager()
     @Synchronized fun grantLocal(context: Context, port: Int) {
         require(port in 1..65535) { "请输入有效的无线调试连接端口" }
         val name = context.packageName; if (!name.matches(Regex("[A-Za-z0-9_.]+"))) throw SecurityException("包名无效")
-        disconnect()
+        disconnectLogTagAdb()
         try {
             if (!connect(localWifiAddress(context), port)) throw IOException("无法连接本机无线调试，请检查连接端口")
             // 权限变化会终止应用进程，后台 shell 负责重新打开首页。
@@ -83,9 +84,41 @@ class LocalAdb private constructor(context: Context) : AbsAdbConnectionManager()
             }
         } finally { disconnect() }
     }
+    @Synchronized fun connectLogTagAdb(context: Context, port: Int) {
+        require(port in 1..65535) { "请输入有效的无线调试连接端口" }
+        if (activeLogTagPort() == port) return
+        disconnectLogTagAdb()
+        try {
+            if (!connect(localWifiAddress(context), port)) throw IOException("无法连接本机无线调试")
+            logTagPort = port
+        } finally {
+            if (logTagPort == null) disconnect()
+        }
+    }
+
+    @Synchronized fun disconnectLogTagAdb() {
+        disconnect()
+        logTagPort = null
+    }
+
+    @Synchronized private fun activeLogTagPort(): Int? = logTagPort?.takeIf { isConnected }
+
+    @Synchronized fun setLogTagDebug(tag: String): Boolean {
+        require(isValidLogTag(tag)) { "日志 Tag 格式无效" }
+        if (activeLogTagPort() == null) throw IOException("ADB 未连接")
+        val property = "log.tag.$tag"
+        // 写入失败时跳过回读，避免把属性原有的 DEBUG 值误报为设置成功。
+        return openStream("shell:setprop $property DEBUG && getprop $property").use { stream ->
+            stream.openInputStream().bufferedReader().readText().trim() == "DEBUG"
+        }
+    }
+
     companion object {
         private const val KEY_ALIAS = "weblogcat_adb_key_wrap"
-        private var instance: LocalAdb? = null
+        private val LOG_TAG_PATTERN = Regex("[A-Za-z0-9_-]+(?:\\.[A-Za-z0-9_-]+)*")
+        fun isValidLogTag(tag: String) = LOG_TAG_PATTERN.matches(tag)
+        @Volatile private var instance: LocalAdb? = null
+        fun connectedLogTagPort(): Int? = instance?.activeLogTagPort()
         @JvmStatic @Synchronized fun get(context: Context): LocalAdb = instance ?: LocalAdb(context.applicationContext).also { instance = it }
         @JvmStatic fun localWifiAddress(context: Context): String {
             val manager = context.getSystemService(ConnectivityManager::class.java)
